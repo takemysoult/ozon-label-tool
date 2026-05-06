@@ -1,0 +1,6 @@
+requests
+pillow
+pymupdf
+customtkinter
+pyinstaller
+pywin32

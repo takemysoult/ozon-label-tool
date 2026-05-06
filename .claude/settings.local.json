@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import ast; ast.parse\\(open\\(r'C:\\\\Users\\\\Admin\\\\Desktop\\\\license server\\\\app.py', encoding='utf-8'\\).read\\(\\)\\); print\\('server OK'\\)\")"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+arial.ttf
+update.exe
+update.bat
+labels.pdf
+config.json
+cache.json
+last_ok.json
+secret.key
