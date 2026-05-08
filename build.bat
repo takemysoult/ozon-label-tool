@@ -29,6 +29,19 @@ pyinstaller ^
 
 echo.
 echo Built: dist\app.exe
+
+set "ISCC_PATH="
+for /f "usebackq delims=" %%I in (`where iscc.exe 2^>nul`) do if not defined ISCC_PATH set "ISCC_PATH=%%I"
+if defined ISCC_PATH (
+  set /p APP_VERSION=<version.txt
+  echo Compiling installer with Inno Setup (ISCC=%ISCC_PATH%)...
+  "%ISCC_PATH%" /Qp /DMyAppVersion=%APP_VERSION% installer.iss || goto :fail
+  echo Built installer: dist\OzonLabelToolSetup-%APP_VERSION%.exe
+) else (
+  echo Inno Setup compiler not found in PATH; installer not built.
+)
+
+echo.
 echo Next:  python ..\license server\sign_release.py dist\app.exe
 echo Then:  upload dist\app.exe and dist\app.exe.sig to server release/ folder
 echo And:   bump LATEST_VERSION env var on the server to match version.txt

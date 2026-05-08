@@ -9,7 +9,9 @@ APP_NAME = "Ozon Label Tool"
 CACHE_TTL_DAYS = 30
 OZON_API_FBS_LIST = "https://api-seller.ozon.ru/v3/posting/fbs/list"
 OZON_API_LABELS = "https://api-seller.ozon.ru/v2/posting/fbs/package-label"
-OZON_PERIOD_DAYS = 365  # максимум, который принимает API
+OZON_TOTAL_DAYS = 365   # глубина выборки (на случай старых застрявших отправлений)
+OZON_CHUNK_DAYS = 30    # размер окна since/to за один запрос — Ozon не принимает большие периоды
+OZON_LABELS_BATCH = 20  # /v2/posting/fbs/package-label принимает максимум 20 номеров за вызов
 
 def resource_path(name):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -46,13 +48,16 @@ def decrypt_str(s: str) -> str:
         return ""
     try:
         return _dp_decrypt(bytes.fromhex(s)).decode("utf-8")
+    except ValueError:
+        # Если значение было сохранено в открытом виде, возвращаем его как есть.
+        return s
     except Exception:
         return ""
 
 # ---------- CONFIG ----------
 DEFAULTS = {
     "client_id": "", "api_key": "",
-    "label_w": 580, "label_h": 400,
+    "label_w": 400, "label_h": 580,
     "font_main": 60, "font_sub": 28,
     "skip_preview": False,
 }
@@ -79,6 +84,9 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_FILE)
 
 # ---------- CACHE напечатанных отправлений (по posting_number) ----------
+def _cache_key(posting_number):
+    return str(posting_number)
+
 def load_cache():
     if not os.path.exists(CACHE_FILE):
         return {}
@@ -88,17 +96,31 @@ def load_cache():
     except (OSError, json.JSONDecodeError):
         return {}
     cutoff = time.time() - CACHE_TTL_DAYS * 86400
-    return {k: v for k, v in data.items() if isinstance(v, (int, float)) and v > cutoff}
+    return {str(k): v for k, v in data.items() if isinstance(v, (int, float)) and v > cutoff}
 
 def save_cache(postings, existing):
     cache = dict(existing)
     now = time.time()
     for p in postings:
-        cache[p] = now
+        cache[_cache_key(p)] = now
     tmp = CACHE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cache, f)
     os.replace(tmp, CACHE_FILE)
+
+def filter_new_postings(postings, cache):
+    known = set(cache.keys())
+    return [p for p in postings if _cache_key(p.get("posting_number")) not in known]
+
+def dedupe_postings(postings):
+    seen = set()
+    result = []
+    for p in postings:
+        key = _cache_key(p.get("posting_number"))
+        if key and key not in seen:
+            seen.add(key)
+            result.append(p)
+    return result
 
 def clear_cache():
     if os.path.exists(CACHE_FILE):
@@ -117,46 +139,93 @@ def print_file(path):
 class OzonError(Exception):
     pass
 
-def ozon_post(url, cid, key, body):
-    r = requests.post(
-        url,
-        headers={"Client-Id": cid, "Api-Key": key, "Content-Type": "application/json"},
-        json=body,
-        timeout=30,
-    )
-    if r.status_code != 200:
-        try:
-            msg = r.json().get("message", r.text[:200])
-        except ValueError:
-            msg = r.text[:200]
-        raise OzonError(f"HTTP {r.status_code}: {msg}")
-    return r.json()
+def _ozon_error_message(r):
+    """Достаём из ответа Ozon осмысленное сообщение об ошибке (включая details)."""
+    try:
+        j = r.json()
+    except ValueError:
+        return r.text[:200]
+    msg = j.get("message") or r.text[:200]
+    details = j.get("details") or []
+    bits = []
+    for d in details:
+        if isinstance(d, dict):
+            bits.append(d.get("value") or d.get("typeUrl") or str(d))
+        else:
+            bits.append(str(d))
+    if bits:
+        msg = f"{msg} [{'; '.join(bits)}]"
+    return msg
 
-def get_postings(cid, key):
-    """Все отправления со статусом awaiting_deliver за максимально допустимый период."""
-    items = []
-    offset = 0
-    page = 1000  # API допускает до 1000 — берём максимум, меньше пагинации
+def ozon_post(url, cid, key, body):
+    try:
+        r = requests.post(
+            url,
+            headers={"Client-Id": cid, "Api-Key": key, "Content-Type": "application/json"},
+            json=body,
+            timeout=30,
+        )
+    except requests.Timeout:
+        raise OzonError("Таймаут — Ozon не ответил за 30 сек")
+    except requests.ConnectionError:
+        raise OzonError("Нет интернет-соединения")
+    except requests.RequestException as e:
+        raise OzonError(f"Ошибка сети: {e}")
+
+    if r.status_code != 200:
+        raise OzonError(f"HTTP {r.status_code}: {_ozon_error_message(r)}")
+    try:
+        return r.json()
+    except ValueError:
+        raise OzonError("Ozon вернул некорректный JSON")
+
+def get_postings(cid, key, on_progress=None):
+    """Все отправления со статусом awaiting_deliver за OZON_TOTAL_DAYS дней.
+    Бьём период на окна по OZON_CHUNK_DAYS дней — Ozon API ограничивает длину периода
+    (на длинных окнах возвращает HTTP 400 PERIOD_IS_TOO_LONG).
+    Дубли между окнами отсекаем по posting_number.
+    on_progress(done, total, found) — опциональный коллбэк для статус-бара."""
+    seen = {}
+    page = 100  # размер страницы; некоторые аккаунты Ozon рубят limit > 100 как invalid_argument
     now = datetime.now(timezone.utc)
-    since = (now - timedelta(days=OZON_PERIOD_DAYS)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    to = now.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    while True:
-        body = {
-            "dir": "ASC",
-            "filter": {"since": since, "to": to, "status": "awaiting_deliver"},
-            "limit": page,
-            "offset": offset,
-            "with": {"analytics_data": False, "financial_data": False},
-        }
-        data = ozon_post(OZON_API_FBS_LIST, cid, key, body)
-        chunk = data.get("result", {}).get("postings", [])
-        items.extend(chunk)
-        if len(chunk) < page:
-            break
-        offset += page
-        if offset > 20000:
-            break
-    return items
+    oldest = now - timedelta(days=OZON_TOTAL_DAYS)
+    total_chunks = 0
+    tmp_end = now
+    while tmp_end > oldest:
+        total_chunks += 1
+        tmp_end = max(tmp_end - timedelta(days=OZON_CHUNK_DAYS), oldest)
+    done_chunks = 0
+
+    end = now
+    while end > oldest:
+        start = max(end - timedelta(days=OZON_CHUNK_DAYS), oldest)
+        since_s = start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        to_s = end.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        offset = 0
+        while True:
+            body = {
+                "dir": "ASC",
+                "filter": {"since": since_s, "to": to_s, "status": "awaiting_deliver"},
+                "limit": page,
+                "offset": offset,
+                "with": {"analytics_data": False, "financial_data": False},
+            }
+            data = ozon_post(OZON_API_FBS_LIST, cid, key, body)
+            chunk = data.get("result", {}).get("postings", [])
+            for p in chunk:
+                pn = p.get("posting_number")
+                if pn and pn not in seen:
+                    seen[pn] = p
+            if len(chunk) < page:
+                break
+            offset += page
+            if offset > 20000:
+                break
+        done_chunks += 1
+        if on_progress:
+            on_progress(done_chunks, total_chunks, len(seen))
+        end = start
+    return list(seen.values())
 
 def extract(postings):
     items = []
@@ -171,24 +240,40 @@ def extract(postings):
             })
     return items
 
-def download_labels(postings_in_order, cid, key):
+def download_labels(postings_in_order, cid, key, on_progress=None):
+    """Качаем ярлыки батчами по OZON_LABELS_BATCH (Ozon не принимает >20 номеров за раз),
+    склеиваем все батчи в один PDF, сохраняя порядок postings_in_order."""
     unique = list(dict.fromkeys(postings_in_order))
-    r = requests.post(
-        OZON_API_LABELS,
-        headers={"Client-Id": cid, "Api-Key": key, "Content-Type": "application/json"},
-        json={"posting_number": unique},
-        timeout=120,
-    )
-    ctype = r.headers.get("Content-Type", "").lower()
-    if r.status_code != 200 or "pdf" not in ctype:
-        try:
-            msg = r.json().get("message", r.text[:200])
-        except ValueError:
-            msg = r.text[:200]
-        raise OzonError(f"Ярлыки: HTTP {r.status_code}: {msg}")
     out = os.path.join(DATA, "ozon_raw_labels.pdf")
-    with open(out, "wb") as f:
-        f.write(r.content)
+    total_batches = (len(unique) + OZON_LABELS_BATCH - 1) // OZON_LABELS_BATCH
+    merged = fitz.open()
+    try:
+        for i in range(0, len(unique), OZON_LABELS_BATCH):
+            batch = unique[i:i + OZON_LABELS_BATCH]
+            try:
+                r = requests.post(
+                    OZON_API_LABELS,
+                    headers={"Client-Id": cid, "Api-Key": key, "Content-Type": "application/json"},
+                    json={"posting_number": batch},
+                    timeout=120,
+                )
+            except requests.Timeout:
+                raise OzonError("Таймаут при загрузке ярлыков — Ozon не ответил за 120 сек")
+            except requests.ConnectionError:
+                raise OzonError("Нет интернет-соединения при загрузке ярлыков")
+            except requests.RequestException as e:
+                raise OzonError(f"Ошибка сети при загрузке ярлыков: {e}")
+
+            ctype = r.headers.get("Content-Type", "").lower()
+            if r.status_code != 200 or "pdf" not in ctype:
+                raise OzonError(f"Ярлыки: HTTP {r.status_code}: {_ozon_error_message(r)}")
+            with fitz.open("pdf", r.content) as part:
+                merged.insert_pdf(part)
+            if on_progress:
+                on_progress(i // OZON_LABELS_BATCH + 1, total_batches, len(unique))
+        merged.save(out)
+    finally:
+        merged.close()
     return out, unique
 
 def check_credentials(cid, key):
@@ -236,7 +321,11 @@ def wrap_text(draw, text, font, max_w):
     lines, line = [], ""
     for w in words:
         test = (line + " " + w).strip()
-        if draw.textlength(test, font=font) <= max_w:
+        try:
+            width = draw.textlength(test, font=font)
+        except AttributeError:
+            width = draw.textsize(test, font=font)[0]
+        if width <= max_w:
             line = test
         else:
             if line:
@@ -249,8 +338,12 @@ def wrap_text(draw, text, font, max_w):
 def create_label_image(article, name, qty, w, h, f1, f2, font_path):
     img = Image.new("RGB", (w, h), "white")
     draw = ImageDraw.Draw(img)
-    font_main = ImageFont.truetype(font_path, f1)
-    font_sub = ImageFont.truetype(font_path, f2)
+    try:
+        font_main = ImageFont.truetype(font_path, f1)
+        font_sub = ImageFont.truetype(font_path, f2)
+    except OSError:
+        font_main = ImageFont.load_default()
+        font_sub = ImageFont.load_default()
     margin = 20
 
     # Артикул — крупно сверху
@@ -272,20 +365,26 @@ def create_label_image(article, name, qty, w, h, f1, f2, font_path):
     return img
 
 def build_combined_pdf(items, ozon_pdf, ordered_postings, w, h, f1, f2, output_path):
+    ordered_postings = list(dict.fromkeys(ordered_postings))
     posting_to_page = {p: idx for idx, p in enumerate(ordered_postings)}
+    posting_items = {}
+    for item in items:
+        posting_items.setdefault(item["posting"], []).append(item)
+
     font_path = resource_path("arial.ttf")
     src = fitz.open(ozon_pdf)
     out = fitz.open()
     try:
-        for item in items:
-            page_idx = posting_to_page.get(item["posting"])
+        for posting in ordered_postings:
+            page_idx = posting_to_page.get(posting)
             if page_idx is None or page_idx >= len(src):
                 continue
-            img = create_label_image(item["article"], item["name"], item["qty"], w, h, f1, f2, font_path)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG", optimize=False, compress_level=1)
-            with fitz.open("png", buf.getvalue()) as label_pdf:
-                out.insert_pdf(label_pdf)
+            for item in posting_items.get(posting, []):
+                img = create_label_image(item["article"], item["name"], item["qty"], w, h, f1, f2, font_path)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG", optimize=False, compress_level=1)
+                page = out.new_page(width=w, height=h)
+                page.insert_image(page.rect, stream=buf.getvalue())
             out.insert_pdf(src, from_page=page_idx, to_page=page_idx)
         out.save(output_path, deflate=True, garbage=3)
     finally:
@@ -568,8 +667,10 @@ def run_worker():
         })
 
         set_status("Загрузка отправлений «Ожидают отгрузки»…", "#f0ad4e")
+        def on_progress(done, total, found):
+            set_status(f"Загрузка «Ожидают отгрузки» {done}/{total} • найдено {found}…", "#f0ad4e")
         try:
-            postings = get_postings(cid, key)
+            postings = get_postings(cid, key, on_progress=on_progress)
         except OzonError as e:
             set_status(f"Ozon API: {e}", "red")
             return
@@ -579,7 +680,8 @@ def run_worker():
             return
 
         cache = load_cache()
-        new_postings = [p for p in postings if p["posting_number"] not in cache]
+        new_postings = filter_new_postings(postings, cache)
+        new_postings = dedupe_postings(new_postings)
         if not new_postings:
             set_status(f"Все {len(postings)} отправлений уже напечатаны (кеш)", "#5cb85c")
             return
@@ -587,9 +689,11 @@ def run_worker():
         items = extract(new_postings)
         unique_postings_count = len(new_postings)
         set_status(f"Скачивание ярлыков Ozon ({unique_postings_count} отправлений)…", "#f0ad4e")
+        def on_labels_progress(done, total, total_postings):
+            set_status(f"Скачивание ярлыков {done}/{total} • {total_postings} отправлений…", "#f0ad4e")
         try:
             ozon_pdf, ordered = download_labels(
-                [i["posting"] for i in items], cid, key
+                [i["posting"] for i in items], cid, key, on_progress=on_labels_progress
             )
         except OzonError as e:
             set_status(f"Ozon API: {e}", "red")
@@ -599,18 +703,18 @@ def run_worker():
         set_status("Формирование PDF…", "#f0ad4e")
         build_combined_pdf(items, ozon_pdf, ordered, w, h, f1, f2, out_path)
 
-        items_postings = [i["posting"] for i in items]
+        ordered_postings = list(dict.fromkeys(i["posting"] for i in items))
         summary = f"{len(items)} этикеток / {unique_postings_count} отправлений"
         set_status(f"Готово: {summary}", "#5cb85c")
 
         if skip_preview_var.get():
             if print_file(out_path):
                 set_status(f"{summary} — отправлено на печать", "#5cb85c")
-                save_cache(items_postings, existing=cache)
+                save_cache(ordered_postings, existing=cache)
             else:
                 set_status("PDF готов, но печать не запустилась", "orange")
         else:
-            app.after(0, lambda: open_preview(out_path, items_postings, cache, summary))
+            app.after(0, lambda: open_preview(out_path, ordered_postings, cache, summary))
 
     except Exception as e:
         set_status(f"Критическая ошибка: {e}", "red")
