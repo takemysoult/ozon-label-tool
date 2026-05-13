@@ -93,7 +93,8 @@ def load_cache():
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"⚠️ Ошибка при загрузке кеша: {e}")
         return {}
     cutoff = time.time() - CACHE_TTL_DAYS * 86400
     return {str(k): v for k, v in data.items() if isinstance(v, (int, float)) and v > cutoff}
@@ -103,10 +104,14 @@ def save_cache(postings, existing):
     now = time.time()
     for p in postings:
         cache[_cache_key(p)] = now
-    tmp = CACHE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cache, f)
-    os.replace(tmp, CACHE_FILE)
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, CACHE_FILE)
+    except Exception as e:
+        print(f"⚠️ Ошибка при сохранении кеша: {e}")
 
 def filter_new_postings(postings, cache):
     known = set(cache.keys())
@@ -123,9 +128,12 @@ def dedupe_postings(postings):
     return result
 
 def clear_cache():
-    if os.path.exists(CACHE_FILE):
-        os.remove(CACHE_FILE)
-    messagebox.showinfo("Кеш", "Кеш напечатанных отправлений очищен.\nПри следующей загрузке будут показаны все отправления из «Ожидают отгрузки».")
+    try:
+        if os.path.exists(CACHE_FILE):
+            os.remove(CACHE_FILE)
+        messagebox.showinfo("Кеш", "Кеш напечатанных отправлений очищен.\nПри следующей загрузке будут показаны все отправления из «Ожидают отгрузки».")
+    except Exception as e:
+        messagebox.showerror("Ошибка", f"Не удалось очистить кеш:\n{e}")
 
 # ---------- PRINT ----------
 def print_file(path):
@@ -317,9 +325,11 @@ def check_credentials(cid, key):
 
 # ---------- LABEL ----------
 def wrap_text(draw, text, font, max_w):
+    """Переносит текст, разбивая длинные слова посимвольно."""
     words = (text or "").split()
     lines, line = [], ""
     for w in words:
+        # Проверяем может ли слово влезть в текущую строку
         test = (line + " " + w).strip()
         try:
             width = draw.textlength(test, font=font)
@@ -328,9 +338,32 @@ def wrap_text(draw, text, font, max_w):
         if width <= max_w:
             line = test
         else:
+            # Слово не влезает
             if line:
                 lines.append(line)
-            line = w
+                line = ""
+            # Проверяем может ли слово влезть на новую строку целиком
+            try:
+                word_width = draw.textlength(w, font=font)
+            except AttributeError:
+                word_width = draw.textsize(w, font=font)[0]
+            if word_width <= max_w:
+                # Слово влезает целиком
+                line = w
+            else:
+                # Слово слишком длинное — разбиваем посимвольно
+                for char in w:
+                    test_char = (line + char).strip()
+                    try:
+                        char_width = draw.textlength(test_char, font=font)
+                    except AttributeError:
+                        char_width = draw.textsize(test_char, font=font)[0]
+                    if char_width <= max_w:
+                        line = test_char
+                    else:
+                        if line:
+                            lines.append(line)
+                        line = char
     if line:
         lines.append(line)
     return lines
@@ -345,14 +378,19 @@ def create_label_image(article, name, qty, w, h, f1, f2, font_path):
         font_main = ImageFont.load_default()
         font_sub = ImageFont.load_default()
     margin = 20
+    line_h_main = f1 + 4
 
-    # Артикул — крупно сверху
-    draw.text((margin, margin), article or "—", font=font_main, fill="black")
+    # Артикул — крупно сверху с переносами
+    y = margin
+    for article_line in wrap_text(draw, article or "—", font_main, w - 2 * margin):
+        draw.text((margin, y), article_line, font=font_main, fill="black")
+        y += line_h_main
+        if y > h * 0.30:
+            break
 
-    # Количество — выделяем красным, если > 1, чтобы не пропустить мультитовар
-    qty_y = margin + f1 + 10
+    # Количество — выделяем красным, если > 1
     qty_color = "red" if qty and qty > 1 else "black"
-    draw.text((margin, qty_y), f"Кол-во: {qty} шт.", font=font_main, fill=qty_color)
+    draw.text((margin, y + 6), f"Кол-во: {qty} шт.", font=font_main, fill=qty_color)
 
     # Название — переносы по словам
     y = int(h * 0.50)
